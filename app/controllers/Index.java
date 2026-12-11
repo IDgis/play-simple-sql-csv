@@ -23,6 +23,8 @@ import javax.inject.Inject;
 
 import play.Configuration;
 import play.Logger;
+import play.api.libs.iteratee.Enumerator;
+import play.core.j.JavaResults;
 import play.db.DB;
 import play.mvc.Controller;
 import play.mvc.Result;
@@ -34,6 +36,8 @@ public class Index extends Controller {
 	private static final int STREAM_MAX_QUEUED_CHUNKS = 64;
 	
 	private static final int FLUSH_EVERY_ROWS = 1000;
+
+	private static final String ERROR_LINE = "\"FOUT: export onvolledig\";";
 	
 	private final ExecutorService csvExecutor = Executors.newCachedThreadPool(runnable -> {
 		Thread thread = new Thread(runnable, "csv-stream");
@@ -109,17 +113,30 @@ public class Index extends Controller {
 		
 		csvExecutor.execute(() -> {
 			Logger.info("streaming csv: " + uuid);
-			try(BufferedWriter writer = new BufferedWriter(
-					new OutputStreamWriter(pipe.getOutputStream(), StandardCharsets.UTF_8))) {
+
+			// Deliberately not try-with-resources: that would close the writer before the catch
+			// runs, and closing sends the normal end of the stream. The client would then get a
+			// truncated CSV that looks complete. Only close after success; on failure, fail()
+			// ends the stream with an error instead.
+			BufferedWriter writer = new BufferedWriter(
+					new OutputStreamWriter(pipe.getOutputStream(), StandardCharsets.UTF_8));
+			try {
 				writeCsv(sql, dateStart, dateEnd, writer, uuid);
+				writer.close();
 				Logger.info("finished streaming csv: " + uuid);
 			} catch(Throwable t) {
-				Logger.error("streaming csv failed: " + uuid, t);
+				writeErrorLine(writer);
 				pipe.fail(t);
+				Logger.error("streaming csv failed: " + uuid, t);
 			}
 		});
 		
-		return ok(pipe.getInputStream(), STREAM_CHUNK_SIZE).as("text/csv; charset=utf-8");
+		// Not ok(InputStream): in Play 2.4 that loses an error thrown by the stream, so the
+		// response hangs instead of being aborted. With an explicitly chunked result the error
+		// reaches Play, which then closes the connection without the final chunk, so the
+		// client sees an incomplete download instead of a truncated CSV that looks complete.
+		Enumerator<byte[]> body = JavaResults.chunked(pipe.getInputStream(), STREAM_CHUNK_SIZE);
+		return new Status(JavaResults.Ok().chunked(body, JavaResults.writeBytes("text/csv; charset=utf-8")));
 	}
 	
 	private void writeCsv(String sql, Timestamp dateStart, Timestamp dateEnd, BufferedWriter writer, String uuid)
@@ -151,47 +168,63 @@ public class Index extends Controller {
 		Logger.info("writing file: " + uuid);
 		Logger.info("free memory before writing: " + Runtime.getRuntime().freeMemory());
 		ResultSetMetaData rsm = rs.getMetaData();
+
+		// Each line is built completely before it is written, so a failure halfway a row
+		// never leaves half a row in the output: the error line always starts on a new line.
+		StringBuilder line = new StringBuilder();
 		for(Integer i = 1; i < rsm.getColumnCount() + 1; i++) {
-			writer.write("\"" + rsm.getColumnName(i) + "\";");
+			line.append("\"").append(rsm.getColumnName(i)).append("\";");
 		}
-		
-		writer.write(System.lineSeparator());
+		line.append(System.lineSeparator());
+		writer.write(line.toString());
 		// Send the header right away, so the client (and proxy) receive bytes immediately.
 		writer.flush();
-		
+
 		long rowCount = 0;
-		while(rs.next()) {	
+		while(rs.next()) {
+			line.setLength(0);
 			for(Integer i = 1; i < rsm.getColumnCount() + 1; i++) {
 				Object o = rs.getObject(i);
-				writeLine(o, writer);
+				appendField(o, line);
 			}
-			
-			writer.write(System.lineSeparator());
-			
+			line.append(System.lineSeparator());
+			writer.write(line.toString());
+
 			if(++rowCount % FLUSH_EVERY_ROWS == 0) {
 				writer.flush();
 			}
 		}
-		
+
 		Logger.info("rows written for " + uuid + ": " + rowCount);
 	}
-	
-	private void writeLine(Object o, BufferedWriter writer) throws IOException {
+
+	private void appendField(Object o, StringBuilder line) {
 		if(o instanceof String) {
 			String text = (String) o;
-			
+
 			if(text.endsWith("\"")) {
 				text = text + "\"";
 			}
-			
-			text = "\"" + text.replaceAll("[\\t\\n\\r]", " ") + "\";";
-			writer.write(text);
+
+			line.append("\"").append(text.replaceAll("[\\t\\n\\r]", " ")).append("\";");
 		} else if(o == null) {
-			String text = "\"" + "" + "\";";
-			writer.write(text);
+			line.append("\"\";");
 		} else {
-			String text = "\"" + o + "\";";
-			writer.write(text);
+			line.append("\"").append(o).append("\";");
+		}
+	}
+
+	/**
+	 * Marks the CSV as incomplete inside the data itself. A proxy can turn the aborted
+	 * response into a normal end (Traefik does), so the client can't always tell from the
+	 * download. Deliberately without the reason: that can contain sensitive details.
+	 */
+	private void writeErrorLine(BufferedWriter writer) {
+		try {
+			writer.write(ERROR_LINE + System.lineSeparator());
+			writer.flush();
+		} catch(Throwable t) {
+			// Best effort: if the client is already gone, nobody will read it anyway.
 		}
 	}
 	
