@@ -35,7 +35,13 @@ public class Index extends Controller {
 	// At most this many chunks wait for a slow client (64 KiB * 64 = 4 MiB per download).
 	private static final int STREAM_MAX_QUEUED_CHUNKS = 64;
 	
-	private static final int FLUSH_EVERY_ROWS = 1000;
+	// With auto commit off, PostgreSQL uses a cursor and fetches this many rows per round trip.
+	private static final int FETCH_SIZE = 5000;
+
+	// Flush several times per batch to keep data flowing. Derived from FETCH_SIZE so the last
+	// flush of a batch falls exactly at its end, before the next (slow) fetch: the whole batch
+	// then reaches the client while the database works. Keep FETCH_SIZE divisible by 5.
+	private static final int FLUSH_EVERY_ROWS = FETCH_SIZE / 5;
 
 	private static final String ERROR_LINE = "\"FOUT: export onvolledig\";";
 	
@@ -152,8 +158,7 @@ public class Index extends Controller {
 				stmt.setTimestamp(2, dateEnd);
 			}
 			
-			// With auto commit off, PostgreSQL uses a cursor and fetches this many rows at a time.
-			stmt.setFetchSize(5000);
+			stmt.setFetchSize(FETCH_SIZE);
 			
 			Logger.info("executing query for: " + uuid);
 			Logger.info("free memory before query: " + Runtime.getRuntime().freeMemory());
