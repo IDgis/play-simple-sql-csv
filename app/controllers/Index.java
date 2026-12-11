@@ -2,33 +2,22 @@ package controllers;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
-import java.io.File;
 import java.io.FileReader;
-import java.io.FileWriter;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.Reader;
+import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Timestamp;
-import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
-import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
-import java.util.stream.Stream;
 
 import javax.inject.Inject;
 
@@ -39,25 +28,27 @@ import play.mvc.Controller;
 import play.mvc.Result;
 
 public class Index extends Controller {
-	private final String timeZone;
+	private static final int STREAM_CHUNK_SIZE = 64 * 1024;
+	
+	// At most this many chunks wait for a slow client (64 KiB * 64 = 4 MiB per download).
+	private static final int STREAM_MAX_QUEUED_CHUNKS = 64;
+	
+	private static final int FLUSH_EVERY_ROWS = 1000;
+	
+	private final ExecutorService csvExecutor = Executors.newCachedThreadPool(runnable -> {
+		Thread thread = new Thread(runnable, "csv-stream");
+		thread.setDaemon(true);
+		return thread;
+	});
 	
 	private String whereClause;
 	
 	private final String filenamePrefix;
 	
-	private final boolean runRemoveDoubleExtraInfo;
-	
 	private final String sqlTemplate;
-	
-	private final String pythonCommand;
-	
-	private final String pythonFile;
 	
 	@Inject
 	public Index(Configuration config) {
-		timeZone = config.getString("app.timezone");
-		Logger.info("time zone set for app is: " + timeZone);
-		
 		whereClause = config.getString("sql.whereClause");
 		if(whereClause != null) whereClause = whereClause.trim();
 		
@@ -85,26 +76,7 @@ public class Index extends Controller {
 			throw new RuntimeException("couldn't read sql file", e);
 		}
 		
-		runRemoveDoubleExtraInfo = Boolean.parseBoolean(config.getString("report.runremovedoubleextrainfo"));
-		Logger.info("runRemoveDoubleExtraInfo: " + runRemoveDoubleExtraInfo);
-		
 		sqlTemplate = sqlTemplateBuilder.toString();
-		
-		final Runnable removeFiles = () -> {
-			try {
-				removeRedundantFiles();
-			} catch(Exception e) {
-				e.printStackTrace();
-			}
-		};
-		
-		pythonCommand = config.getString("report.python.command");
-		pythonFile = config.getString("report.python.file");
-		
-		Logger.info("pythonCommand is: " + pythonCommand);
-		Logger.info("pythonFile is: " + pythonFile);
-		
-		Executors.newScheduledThreadPool(1).scheduleAtFixedRate(removeFiles, 30, 30, TimeUnit.MINUTES);
 	}
 	
 	public Result index() {
@@ -114,27 +86,56 @@ public class Index extends Controller {
 		Logger.info("the date start param is: " + dateStartParam);
 		Logger.info("the date end param is: " + dateEndParam);
 		
-		String sql = sqlTemplate;
-		if((dateStartParam == null || dateEndParam == null) && whereClause != null) {
-			sql = sqlTemplate.replace(whereClause, "");
-		}
+		boolean useDateFilter = dateStartParam != null && dateEndParam != null && whereClause != null;
+		
+		String sql = (dateStartParam == null || dateEndParam == null) && whereClause != null
+				? sqlTemplate.replace(whereClause, "")
+				: sqlTemplate;
+		
+		// Parse the dates now, so invalid input fails here and not halfway a stream.
+		Timestamp dateStart = useDateFilter ? convertStringToTimestamp(dateStartParam, false) : null;
+		Timestamp dateEnd = useDateFilter ? convertStringToTimestamp(dateEndParam, true) : null;
 		
 		String uuid = UUID.randomUUID().toString();
-		String filePathString = "/opt/csvs/" + uuid + ".csv";
-		Logger.info("path of file to be written: " + filePathString);
 		
+		LocalDateTime now = LocalDateTime.now();
+		String dateTime = now.format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm"));
+		
+		response().setHeader(
+				"Content-Disposition", "attachment; filename=\"" + 
+				filenamePrefix + dateTime + ".csv\"");
+		
+		StreamingPipe pipe = new StreamingPipe(STREAM_CHUNK_SIZE, STREAM_MAX_QUEUED_CHUNKS);
+		
+		csvExecutor.execute(() -> {
+			Logger.info("streaming csv: " + uuid);
+			try(BufferedWriter writer = new BufferedWriter(
+					new OutputStreamWriter(pipe.getOutputStream(), StandardCharsets.UTF_8))) {
+				writeCsv(sql, dateStart, dateEnd, writer, uuid);
+				Logger.info("finished streaming csv: " + uuid);
+			} catch(Throwable t) {
+				Logger.error("streaming csv failed: " + uuid, t);
+				pipe.fail(t);
+			}
+		});
+		
+		return ok(pipe.getInputStream(), STREAM_CHUNK_SIZE).as("text/csv; charset=utf-8");
+	}
+	
+	private void writeCsv(String sql, Timestamp dateStart, Timestamp dateEnd, BufferedWriter writer, String uuid)
+			throws SQLException, IOException {
 		try(
 			Connection connection = DB.getConnection(false);
 			PreparedStatement stmt = connection.prepareStatement(sql);
-			BufferedWriter writer = new BufferedWriter(new FileWriter(filePathString));
 		) {
 			Logger.info("auto commit: " + connection.getAutoCommit());
 			
-			if(dateStartParam != null && dateEndParam != null && whereClause != null) {
-				stmt.setTimestamp(1, convertStringToTimestamp(dateStartParam, false));
-				stmt.setTimestamp(2, convertStringToTimestamp(dateEndParam, true));
+			if(dateStart != null && dateEnd != null) {
+				stmt.setTimestamp(1, dateStart);
+				stmt.setTimestamp(2, dateEnd);
 			}
 			
+			// With auto commit off, PostgreSQL uses a cursor and fetches this many rows at a time.
 			stmt.setFetchSize(5000);
 			
 			Logger.info("executing query for: " + uuid);
@@ -143,88 +144,7 @@ public class Index extends Controller {
 				Logger.info("free memory after query: " + Runtime.getRuntime().freeMemory());
 				handleResultSet(rs, writer, uuid);
 			}
-		} catch(IOException ioe) {
-			ioe.printStackTrace();
-		} catch(SQLException sqle) {
-			sqle.printStackTrace();
-		} catch(RuntimeException re) {
-			re.printStackTrace();
-		} catch(OutOfMemoryError oome) {
-			oome.printStackTrace();
 		}
-		
-		LocalDateTime now = LocalDateTime.now();
-		String dateTime = now.format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm"));
-		
-		response().setContentType("text/csv; charset=utf-8");
-		response().setHeader(
-				"Content-Disposition", "attachment; filename=\"" + 
-				filenamePrefix + dateTime + ".csv\"");
-		
-		if(runRemoveDoubleExtraInfo) {
-			Logger.info("removing double rows");
-			String filePathCondensedString = "/opt/csvs/" + uuid + "_condensed.csv";
-			
-			runPythonScript(filePathString, filePathCondensedString);
-			
-			return ok(new File(filePathCondensedString)).as("UTF-8").as("text/csv");
-		}
-		
-		Logger.info("returning file: " + uuid);
-		
-		return ok(new File(filePathString)).as("UTF-8").as("text/csv");
-	}
-	
-	private void runPythonScript(String inputFile, String outputFile) {
-		try {
-			String pythonExec = 
-					pythonCommand
-						.concat(" ")
-						.concat(pythonFile)
-						.concat(" ")
-						.concat(inputFile)
-						.concat(" ")
-						.concat(outputFile);
-			
-			Logger.info("python exec: {}", pythonExec);
-			
-			Process process = Runtime.getRuntime().exec(pythonExec);
-			InputStream inputStream = process.getInputStream();
-			String inputContent = getInputStreamContent(inputStream);
-			if(inputContent != null && inputContent.trim().length() > 0) {
-				Logger.info("input is: {}", inputContent);
-			}
-			
-			InputStream errorStream = process.getErrorStream();
-			String errorContent = getInputStreamContent(errorStream);
-			if(errorContent != null && errorContent.trim().length() > 0) {
-				Logger.info("error is: {}", errorContent);
-			}
-		} catch (IOException e) {
-			e.printStackTrace();
-		}
-	}
-	
-	private String getInputStreamContent(InputStream inputStream) {
-		int bufferSize = 1024;
-		char[] buffer = new char[bufferSize];
-		StringBuilder out = new StringBuilder();
-		
-		try(Reader in = new InputStreamReader(inputStream, StandardCharsets.UTF_8);) {
-			for (int numRead; (numRead = in.read(buffer, 0, buffer.length)) > 0; ) {
-				out.append(buffer, 0, numRead);
-			}
-		} catch (IOException ioe) {
-			ioe.printStackTrace();
-		} finally {
-			try {
-				inputStream.close();
-			} catch (IOException ioe) {
-				ioe.printStackTrace();
-			}
-		}
-		
-		return out.toString();
 	}
 	
 	private void handleResultSet(ResultSet rs, BufferedWriter writer, String uuid) throws SQLException, IOException {
@@ -236,7 +156,10 @@ public class Index extends Controller {
 		}
 		
 		writer.write(System.lineSeparator());
+		// Send the header right away, so the client (and proxy) receive bytes immediately.
+		writer.flush();
 		
+		long rowCount = 0;
 		while(rs.next()) {	
 			for(Integer i = 1; i < rsm.getColumnCount() + 1; i++) {
 				Object o = rs.getObject(i);
@@ -244,7 +167,13 @@ public class Index extends Controller {
 			}
 			
 			writer.write(System.lineSeparator());
+			
+			if(++rowCount % FLUSH_EVERY_ROWS == 0) {
+				writer.flush();
+			}
 		}
+		
+		Logger.info("rows written for " + uuid + ": " + rowCount);
 	}
 	
 	private void writeLine(Object o, BufferedWriter writer) throws IOException {
@@ -270,46 +199,5 @@ public class Index extends Controller {
 		LocalDate parsedDate = LocalDate.parse(dateAsString, DateTimeFormatter.ofPattern("yyyy-MM-dd"));
 		LocalDate actualDate = endDate ? parsedDate.plusDays(1) : parsedDate;
 		return Timestamp.valueOf(actualDate.atStartOfDay());
-	}
-	
-	private void removeRedundantFiles() {
-		Logger.info("checking redundant files...");
-		Path list = Paths.get("/opt/csvs");
-		try(Stream<Path> paths = Files.list(list);) {
-			paths
-				.filter(this::fileShouldBeRemoved)
-				.forEach(this::removeRedundantFile);
-		} catch (IOException ioe) {
-			ioe.printStackTrace();
-		}
-	}
-	
-	private boolean fileShouldBeRemoved(Path path) {
-		try {
-			ZonedDateTime fileTime = ZonedDateTime.ofInstant(
-					Files.getLastModifiedTime(path).toInstant(), ZoneId.of(timeZone));
-			
-			ZonedDateTime now = ZonedDateTime.of(LocalDateTime.now(), ZoneId.of(timeZone));
-			
-			Duration d = Duration.between(fileTime, now);
-			long ageOfFileInMinutes = d.toMinutes();
-			
-			Logger.info("file " + path.getFileName() + " is " + ageOfFileInMinutes + " minutes old");
-			
-			return ageOfFileInMinutes > 300;
-		} catch (IOException ioe) {
-			ioe.printStackTrace();
-			return false;
-		}
-	}
-	
-	private void removeRedundantFile(Path path) {
-		try {
-			Logger.info("file to be removed: " + path.getFileName());
-			
-			Files.delete(path);
-		} catch (IOException ioe) {
-			ioe.printStackTrace();
-		}
 	}
 }
