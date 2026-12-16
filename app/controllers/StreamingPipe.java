@@ -47,14 +47,30 @@ final class StreamingPipe {
 	}
 
 	/**
-	 * Called by the producer when it cannot complete. The reader gets an
+	 * Called by the producer when it cannot complete. Everything already flushed
+	 * (such as an error line) is still delivered; after that the reader gets an
 	 * IOException instead of a normal end of stream, so Play aborts the response
 	 * and the client sees a failed download, not a CSV that looks complete.
 	 */
 	void fail(Throwable t) {
 		failure = t;
-		queue.clear();
-		queue.offer(EOF);
+		try {
+			put(EOF);
+		} catch(IOException e) {
+			// The client is gone: there is nobody left to tell.
+		}
+	}
+
+	private void put(byte[] chunk) throws IOException {
+		try {
+			// Re-check regularly so the producer stops when the client goes away.
+			while(!queue.offer(chunk, 1, TimeUnit.SECONDS)) {
+				if(readerClosed) throw new IOException("client closed the connection");
+			}
+		} catch(InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new IOException("interrupted while writing", e);
+		}
 	}
 
 	private class PipeOutputStream extends OutputStream {
@@ -105,18 +121,6 @@ final class StreamingPipe {
 		private void ensureOpen() throws IOException {
 			if(closed) throw new IOException("stream closed");
 			if(readerClosed) throw new IOException("client closed the connection");
-		}
-
-		private void put(byte[] chunk) throws IOException {
-			try {
-				// Re-check regularly so the producer stops when the client goes away.
-				while(!queue.offer(chunk, 1, TimeUnit.SECONDS)) {
-					if(readerClosed) throw new IOException("client closed the connection");
-				}
-			} catch(InterruptedException e) {
-				Thread.currentThread().interrupt();
-				throw new IOException("interrupted while writing", e);
-			}
 		}
 	}
 
