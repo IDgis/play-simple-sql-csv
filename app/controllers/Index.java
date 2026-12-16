@@ -35,13 +35,8 @@ public class Index extends Controller {
 	// At most this many chunks wait for a slow client (64 KiB * 64 = 4 MiB per download).
 	private static final int STREAM_MAX_QUEUED_CHUNKS = 64;
 	
-	// With auto commit off, PostgreSQL uses a cursor and fetches this many rows per round trip.
-	private static final int FETCH_SIZE = 5000;
-
-	// Flush several times per batch to keep data flowing. Derived from FETCH_SIZE so the last
-	// flush of a batch falls exactly at its end, before the next (slow) fetch: the whole batch
-	// then reaches the client while the database works. Keep FETCH_SIZE divisible by 5.
-	private static final int FLUSH_EVERY_ROWS = FETCH_SIZE / 5;
+	// How many times per database batch the rows written so far are flushed to the client.
+	private static final int FLUSHES_PER_FETCH = 5;
 
 	private static final String ERROR_LINE = "\"FOUT: export onvolledig\";";
 	
@@ -56,7 +51,16 @@ public class Index extends Controller {
 	private final String filenamePrefix;
 	
 	private final String sqlTemplate;
-	
+
+	// With auto commit off, PostgreSQL uses a cursor and fetches this many rows per round trip.
+	// Configurable per report: for heavy queries (many columns, XML operations) a smaller value
+	// lets the first rows arrive sooner, because PostgreSQL computes a whole batch before sending it.
+	private final int fetchSize;
+
+	// Flush several times per batch to keep data flowing. handleResultSet also flushes at the end
+	// of every batch, so the whole batch reaches the client before the next (slow) fetch.
+	private final int flushEveryRows;
+
 	@Inject
 	public Index(Configuration config) {
 		whereClause = config.getString("sql.whereClause");
@@ -87,6 +91,14 @@ public class Index extends Controller {
 		}
 		
 		sqlTemplate = sqlTemplateBuilder.toString();
+
+		fetchSize = config.getInt("sql.fetchSize", 5000);
+		if(fetchSize <= 0) {
+			throw new IllegalArgumentException("sql.fetchSize must be positive, but is: " + fetchSize);
+		}
+		flushEveryRows = Math.max(1, fetchSize / FLUSHES_PER_FETCH);
+
+		Logger.info("fetchSize: " + fetchSize + ", flushEveryRows: " + flushEveryRows);
 	}
 	
 	public Result index() {
@@ -158,7 +170,7 @@ public class Index extends Controller {
 				stmt.setTimestamp(2, dateEnd);
 			}
 			
-			stmt.setFetchSize(FETCH_SIZE);
+			stmt.setFetchSize(fetchSize);
 			
 			Logger.info("executing query for: " + uuid);
 			Logger.info("free memory before query: " + Runtime.getRuntime().freeMemory());
@@ -195,7 +207,9 @@ public class Index extends Controller {
 			line.append(System.lineSeparator());
 			writer.write(line.toString());
 
-			if(++rowCount % FLUSH_EVERY_ROWS == 0) {
+			// The second check flushes at the end of every batch, also when fetchSize is
+			// not a multiple of flushEveryRows.
+			if(++rowCount % flushEveryRows == 0 || rowCount % fetchSize == 0) {
 				writer.flush();
 			}
 		}
